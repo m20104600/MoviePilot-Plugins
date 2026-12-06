@@ -241,6 +241,62 @@ def parse_cron_entries(text: Any) -> List[Tuple[str, str]]:
     return out
 
 
+def walk_threshold(raw: Any) -> int:
+    text = str(raw if raw is not None else "").strip().lower()
+    if text in ("0", "off", "false", "no"):
+        return 0
+    if not re.fullmatch(r"[1-9]\d{0,4}", text):
+        return 2000
+    n = int(text)
+    return n if n <= 10000 else 2000
+
+
+def select_walk_balls(items: List[dict], threshold: int) -> Optional[List[dict]]:
+    """Return minimal-overshoot subset; None means unknown values, defer all."""
+    if not threshold:
+        return list(items)
+    paths: List[Any] = [None] * threshold
+    paths[0] = (-1, None)
+    best, best_sum, total = None, float("inf"), 0
+    for index, item in enumerate(items):
+        value = item.get("val") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or not item.get("id") or isinstance(value, bool) or not re.fullmatch(r"\d+", str(value)):
+            return None
+        value = int(str(value))
+        total += value
+        if total > 9007199254740991:
+            return None
+        if not value:
+            continue
+        for s in range(threshold - 1, -1, -1):
+            if paths[s] is None:
+                continue
+            amount = s + value
+            if amount >= threshold:
+                if amount < best_sum:
+                    best, best_sum = (index, paths[s]), amount
+            elif paths[amount] is None:
+                paths[amount] = (index, paths[s])
+    if total < threshold or best is None:
+        return []
+    chosen = []
+    while best is not None and best[0] >= 0:
+        chosen.append(items[best[0]])
+        best = best[1]
+    return list(reversed(chosen))
+
+
+def carbon_task_state(tasks: List[dict]) -> str:
+    matches = [t for t in tasks if isinstance(t, dict) and t.get("name") == "减碳2000g"]
+    if len(matches) != 1:
+        return "unknown"
+    d = matches[0].get("taskTakeDTO") or {}
+    current, limit = d.get("currentComplete"), d.get("maxCompleteLimit")
+    if not re.fullmatch(r"\d+", str(current)) or not re.fullmatch(r"[1-9]\d*", str(limit)):
+        return "unknown"
+    return "done" if int(str(current)) >= int(str(limit)) else "pending"
+
+
 def parse_waits(text: Any) -> List[int]:
     """解析复查间隔（秒，逗号分隔）→ 毫秒列表。"""
     out: List[int] = []
@@ -319,7 +375,7 @@ class ZeekrCheckin(_PluginBase):
         "支持 App / 网页 Token 自动识别、多账号，定时可自定义。"
     )
     plugin_icon = ICON_URL
-    plugin_version = "1.4.4"
+    plugin_version = "1.5.0"
     plugin_author = "m20104600"
     author_url = "https://github.com/m20104600"
     plugin_config_prefix = "zeekrcheckin_"
@@ -334,6 +390,7 @@ class ZeekrCheckin(_PluginBase):
     _claim_crons: List[Tuple[str, str]] = []
     _steps: str = "10000-20000"
     _poll: bool = False
+    _walk_threshold: int = 2000
     _notify: bool = True
     _verbose: bool = False
     _app_version: str = ""
@@ -371,6 +428,7 @@ class ZeekrCheckin(_PluginBase):
         steps_config = config.get("steps", "10000-20000")
         self._steps = "" if steps_config is None else str(steps_config).strip()
         self._poll = bool(config.get("poll"))
+        self._walk_threshold = walk_threshold(config.get("walk_threshold", "2000"))
         self._notify = bool(config.get("notify", True))
         self._verbose = bool(config.get("verbose"))
         self._app_version = str(config.get("appver") or "").strip()
@@ -650,6 +708,15 @@ class ZeekrCheckin(_PluginBase):
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 3},
+                                "content": [{"component": "VTextField", "props": {
+                                    "model": "walk_threshold", "label": "能量积攒门槛 (g)",
+                                    "hint": "默认 2000；0/off 关闭积攒并全部领取。球能否跨天及有效期尚待验证。",
+                                    "persistent-hint": True,
+                                }}],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -676,6 +743,7 @@ class ZeekrCheckin(_PluginBase):
             "device_id": "22662488723687344953",
             "appver": "",
             "poll": False,
+            "walk_threshold": "2000",
             "like": False,
         }
 
@@ -906,6 +974,7 @@ class ZeekrCheckin(_PluginBase):
                     settle=min(self._settle, 120),
                 )
                 result = {
+                    "deferredEnergy": again.get("deferredEnergy") or result.get("deferredEnergy", ""),
                     "debrisCount": result["debrisCount"] + again["debrisCount"],
                     "lotteryCount": result.get("lotteryCount", 0) + again.get("lotteryCount", 0),
                     "walkVal": result["walkVal"] + again["walkVal"],
@@ -926,6 +995,8 @@ class ZeekrCheckin(_PluginBase):
                     "；".join(f"{f.get('label')}→{f.get('reason')}" for f in failures),
                 )
             )
+        elif result.get("deferredEnergy"):
+            out("✅ 其他任务处理完毕，能量球按积攒策略保留")
         else:
             out("🎉 全部完成！")
         return {"ok": ok, "warn": bool(failures), "lines": lines}
@@ -1323,7 +1394,7 @@ class ZeekrCheckin(_PluginBase):
         waits: Optional[List[int]] = None,
         settle: Optional[int] = None,
         max_seconds: Optional[int] = None,
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Any]:
         """领取循环：先领能量球 → 领极值 → 批量领碎片 → 复查。
 
         顺序不能反：能量球入账会让「减碳2000g」任务达标，进而生成新碎片。
@@ -1345,6 +1416,9 @@ class ZeekrCheckin(_PluginBase):
         rounds = 0
         last_claim_at = 0.0
         conclusion = ""
+        deferred_note = ""
+        carbon_state = None
+        threshold = self._walk_threshold
 
         def fresh(items: List[dict]) -> List[dict]:
             return [i for i in items if i.get("id") not in claimed]
@@ -1377,12 +1451,33 @@ class ZeekrCheckin(_PluginBase):
                 conclusion = "⏹ 插件停用，领取中断"
                 break
 
-            w_try, g_try, d_try, l_try = bump(w), bump(g), bump(d), bump(l)
+            w_selected = w
+            if threshold and w:
+                if carbon_state is None:
+                    try:
+                        carbon_state = carbon_task_state(self._get_tasks(ctx))
+                    except Exception:
+                        carbon_state = "unknown"
+                remaining = max(0, threshold - ctx.get("carbon_claimed_this_run", 0))
+                selected = select_walk_balls(w, remaining) if carbon_state == "pending" and remaining > 0 else []
+                if selected is None:
+                    selected, deferred_note = [], "能量球数据异常，暂不领取"
+                elif carbon_state == "unknown":
+                    deferred_note = "减碳任务状态未确认，能量球暂不领取"
+                elif carbon_state == "done" or remaining == 0:
+                    deferred_note = f"今日减碳任务已完成或本次已达门槛，保留 {len(w)} 个能量球"
+                elif not selected:
+                    total = sum(int(str(item.get("val"))) for item in w)
+                    deferred_note = f"能量球 {len(w)} 个共 {total}g，未达门槛，继续积攒"
+                else:
+                    deferred_note = f"其余 {len(w) - len(selected)} 个能量球保留" if len(selected) < len(w) else ""
+                w_selected = selected
+            w_try, g_try, d_try, l_try = bump(w_selected), bump(g), bump(d), bump(l)
 
             if not d_try and not w_try and not g_try and not l_try:
-                if d or w or g or l:
-                    # 列表里还有东西，但都重试到上限了 —— 绝不能报「已领完」
-                    for item in list(d) + list(w) + list(g) + list(l):
+                if d or w_selected or g or l:
+                    # 故意保留的能量不属于领取失败
+                    for item in list(d) + list(w_selected) + list(g) + list(l):
                         failed.setdefault(
                             item.get("id"),
                             {
@@ -1403,9 +1498,9 @@ class ZeekrCheckin(_PluginBase):
                         )
                     else:
                         conclusion = (
+                            "ℹ️ 能量球暂不领取" if deferred_note else
                             f"✅ 复查确认：可取皆已领完（共 {rounds} 轮 / {round(elapsed)}s）"
-                            if poll
-                            else "✅ 本次查询无待领取奖励"
+                            if poll else "✅ 本次查询无待领取奖励"
                         )
                     break
                 wait_try = waits_ms[max(0, min(empty_streak - 1, len(waits_ms) - 1))]
@@ -1416,6 +1511,7 @@ class ZeekrCheckin(_PluginBase):
             else:
                 walked = self._claim_walk(ctx, w_try, out)
                 walk_val += int(walked.get("val") or 0)
+                ctx["carbon_claimed_this_run"] = ctx.get("carbon_claimed_this_run", 0) + int(walked.get("val") or 0)
                 settle(w_try, walked.get("failed") or [])
                 for f in walked.get("failed") or []:
                     failed[f.get("id")] = f
@@ -1457,7 +1553,10 @@ class ZeekrCheckin(_PluginBase):
 
         if conclusion:
             out(conclusion)
+        if deferred_note:
+            out(f"⏳ {deferred_note}")
         return {
+            "deferredEnergy": deferred_note,
             "debrisCount": debris_count,
             "lotteryCount": lottery_count,
             "walkVal": walk_val,

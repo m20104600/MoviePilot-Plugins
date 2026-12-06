@@ -339,7 +339,7 @@ class FlowTest(unittest.TestCase):
         if extra:
             responses.update(extra)
         p = FakePlugin(responses)
-        p.init_plugin({"enabled": True, "token": make_jwt(), "appver": "4.9.33", "verbose": True, **config})
+        p.init_plugin({"enabled": True, "token": make_jwt(), "appver": "4.9.33", "verbose": True, "walk_threshold": "0", **config})
         return p
 
     def test_full_flow_order_and_result(self):
@@ -697,7 +697,7 @@ class ClaimRetryTest(unittest.TestCase):
         if claim_debris is not None:
             responses[plugin.ZEEKR_API["claimDebris"]] = claim_debris
         p = FakePlugin(responses)
-        p.init_plugin({"enabled": True, "token": make_jwt(), "appver": "4.9.33", "verbose": True, **config})
+        p.init_plugin({"enabled": True, "token": make_jwt(), "appver": "4.9.33", "verbose": True, "walk_threshold": "0", **config})
         return p
 
     def test_fail_reason_reads_server_message(self):
@@ -807,6 +807,47 @@ class ClaimRetryTest(unittest.TestCase):
         self.assertIn("❌ 能量球领取失败（77g）: 领取失败", text)
         self.assertIn("未领净", text)
         self.assertNotIn("🎉 全部完成！", text)
+
+
+class EnergyReservationTest(unittest.TestCase):
+    @staticmethod
+    def balls(values):
+        return [{"id": f"W{i}", "val": value} for i, value in enumerate(values)]
+
+    def test_selection_and_safety(self):
+        self.assertEqual(plugin.walk_threshold("off"), 0)
+        self.assertEqual(plugin.walk_threshold("bad"), 2000)
+        self.assertEqual(plugin.select_walk_balls(self.balls([900, 1000]), 2000), [])
+        chosen = plugin.select_walk_balls(self.balls([900, 1100, 1000, 1001]), 2000)
+        self.assertEqual(sum(i["val"] for i in chosen), 2000)
+        self.assertIsNone(plugin.select_walk_balls([{"id": "bad", "val": "bad"}], 2000))
+        import itertools
+        values = [88, 997, 1103, 1240, 800, 153, 512, 1900]
+        for threshold in [500, 1200, 2000, 2600]:
+            possible = [sum(v for v, flag in zip(values, flags) if flag) for flags in itertools.product([0, 1], repeat=len(values))]
+            expected = min(v for v in possible if v >= threshold)
+            self.assertEqual(sum(i["val"] for i in plugin.select_walk_balls(self.balls(values), threshold)), expected)
+
+    def test_flow_preserves_energy_but_claims_other_rewards(self):
+        for state, values, expected in [("pending", [900, 1000], 0), ("pending", [900, 1100, 1000, 1001], 2), ("done", [2000, 500], 0), ("unknown", [2000, 500], 0)]:
+            with self.subTest(state=state, values=values):
+                p = FakePlugin()
+                p._walk_threshold = 2000
+                p._stop = False
+                ctx = {}
+                claimed = []
+                tasks = [] if state == "unknown" else [{"name": "减碳2000g", "taskTakeDTO": {"currentComplete": int(state == "done"), "maxCompleteLimit": 1}}]
+                p._get_tasks = lambda *_: tasks
+                p._get_uncollected = lambda *_: {"walkList": self.balls(values), "debrisList": [{"id": "D"}], "integralList": [], "lotteryList": []}
+                p._claim_walk = lambda ctx, items, out: claimed.extend(items) or {"val": sum(i["val"] for i in items), "failed": []}
+                p._claim_debris = lambda *_: {"claimed": ["D"], "failed": []}
+                p._claim_integral = lambda *_: {"val": 0, "failed": []}
+                p._claim_seven_day_lottery = lambda *_: {"claimed": [], "failed": []}
+                result = p._claim_all(ctx, lambda *_: None, lambda *_: None)
+                self.assertEqual(len(claimed), expected)
+                self.assertEqual(result["debrisCount"], 1)
+                self.assertTrue(result["deferredEnergy"])
+                self.assertFalse(result["failed"])
 
 
 if __name__ == "__main__":
