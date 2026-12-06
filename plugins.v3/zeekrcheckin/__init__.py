@@ -319,7 +319,7 @@ class ZeekrCheckin(_PluginBase):
         "支持 App / 网页 Token 自动识别、多账号，定时可自定义。"
     )
     plugin_icon = ICON_URL
-    plugin_version = "1.4.3"
+    plugin_version = "1.4.4"
     plugin_author = "m20104600"
     author_url = "https://github.com/m20104600"
     plugin_config_prefix = "zeekrcheckin_"
@@ -1200,6 +1200,14 @@ class ZeekrCheckin(_PluginBase):
         pending: List[Dict[str, Any]] = []
         data = self._post(ctx, ZEEKR_API["claimDebris"], {"applyCmdList": [to_cmd(i) for i in debris_list]})
         payload = data.get("data")
+        if data.get("code") == "000000" and isinstance(payload, list) and len(payload) != len(debris_list):
+            # The response cannot be mapped reliably; do not immediately replay
+            # an operation whose server-side outcome is unknown.
+            out("⚠️ 批量领取返回条数不符，结果未确认，稍后重新查询")
+            return {"claimed": [], "failed": [
+                {"id": item.get("id"), "label": label_of(item), "reason": "批量返回条数不符，结果未确认"}
+                for item in debris_list
+            ]}
         if data.get("code") == "000000" and isinstance(payload, list):
             for index, record in enumerate(payload):
                 item = debris_list[index] if index < len(debris_list) else {}

@@ -729,6 +729,22 @@ class ClaimRetryTest(unittest.TestCase):
         self.assertIn("🎉 全部完成！", text)
         self.assertNotIn("未领净", text)
 
+    def test_mismatched_batch_results_are_not_claimed(self):
+        """返回条数不符时，不能按索引推测哪项已领取，也不立即重放未知结果。"""
+        two = {"code": "000000", "data": {"uncollectedVal": [
+            {"id": "D1", "valDefineCode": plugin.VAL_DEBRIS, "eventCode": "E1", "sourceId": "步行"},
+            {"id": "D2", "valDefineCode": plugin.VAL_DEBRIS, "eventCode": "E2", "sourceId": "阅读"},
+        ]}}
+        for payload in ([], [{"success": True}], [{"success": True}] * 3):
+            with self.subTest(payload=payload):
+                p = self.build(claim_debris={"code": "000000", "data": payload}, uncollected=two)
+                out = p.run_checkin(mode="claim", tag="早间补领")
+                text = "\n".join(out["lines"])
+                self.assertEqual(p.paths().count(plugin.ZEEKR_API["claimDebris"]), 1)
+                self.assertIn("未领净 2 项", text)
+                self.assertIn("未确认", text)
+                self.assertNotIn("🎉 全部完成！", text)
+
     def test_failed_claim_is_surfaced_not_reported_done(self):
         """一直领不掉 → 通知标题与正文都必须说清楚，不许写「全部完成」。"""
         p = self.build(claim_debris={"code": "000000", "data": [{"success": False, "msg": "系统繁忙"}]})
