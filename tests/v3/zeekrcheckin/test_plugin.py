@@ -745,6 +745,24 @@ class ClaimRetryTest(unittest.TestCase):
                 self.assertIn("未确认", text)
                 self.assertNotIn("🎉 全部完成！", text)
 
+    def test_unconfirmed_response_is_not_replayed_even_with_polling(self):
+        for response in ({"code": "PARSE_ERROR"}, {"code": "NETWORK_ERROR"}, {"code": "000000", "data": None}, {"code": "000000", "data": [None]}, {"code": "000000", "data": [{"success": False, "msg": "正在处理中，请勿重复提交！"}]}, {}):
+            with self.subTest(response=response):
+                p = self.build(claim_debris=response or {"code": "PARSE_ERROR"}, poll=True, waits="1,1,1", settle=1, max=10)
+                result = p.run_checkin(mode="claim", tag="")
+                self.assertEqual(p.paths().count(plugin.ZEEKR_API["claimDebris"]), 1)
+                self.assertIn("未确认", "\n".join(result["lines"]))
+                self.assertNotIn("🎉 全部完成！", "\n".join(result["lines"]))
+
+    def test_unconfirmed_is_not_replayed_by_second_scan_in_same_run(self):
+        p = self.build(claim_debris={"code": "PARSE_ERROR"})
+        ctx = {}
+        p._claim_all(ctx, lambda *_: None, lambda *_: None)
+        second = p._claim_all(ctx, lambda *_: None, lambda *_: None)
+        self.assertEqual(p.paths().count(plugin.ZEEKR_API["claimDebris"]), 1)
+        self.assertEqual(len(second["failed"]), 1)
+        self.assertIn("未确认", second["failed"][0]["reason"])
+
     def test_failed_claim_is_surfaced_not_reported_done(self):
         """一直领不掉 → 通知标题与正文都必须说清楚，不许写「全部完成」。"""
         p = self.build(claim_debris={"code": "000000", "data": [{"success": False, "msg": "系统繁忙"}]})

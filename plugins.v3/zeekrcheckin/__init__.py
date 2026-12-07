@@ -375,7 +375,7 @@ class ZeekrCheckin(_PluginBase):
         "支持 App / 网页 Token 自动识别、多账号，定时可自定义。"
     )
     plugin_icon = ICON_URL
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "m20104600"
     author_url = "https://github.com/m20104600"
     plugin_config_prefix = "zeekrcheckin_"
@@ -1054,6 +1054,8 @@ class ZeekrCheckin(_PluginBase):
             with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()) as resp:
                 text = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as error:
+            if path == ZEEKR_API["claimDebris"] and error.code >= 500:
+                return {"code": "HTTP_ERROR", "msg": "领取服务响应异常"}
             try:
                 text = error.read().decode("utf-8", "replace")
             except Exception:
@@ -1269,52 +1271,47 @@ class ZeekrCheckin(_PluginBase):
 
         claimed: List[str] = []
         pending: List[Dict[str, Any]] = []
-        data = self._post(ctx, ZEEKR_API["claimDebris"], {"applyCmdList": [to_cmd(i) for i in debris_list]})
-        payload = data.get("data")
-        if data.get("code") == "000000" and isinstance(payload, list) and len(payload) != len(debris_list):
-            # The response cannot be mapped reliably; do not immediately replay
-            # an operation whose server-side outcome is unknown.
-            out("⚠️ 批量领取返回条数不符，结果未确认，稍后重新查询")
-            return {"claimed": [], "failed": [
-                {"id": item.get("id"), "label": label_of(item), "reason": "批量返回条数不符，结果未确认"}
-                for item in debris_list
-            ]}
-        if data.get("code") == "000000" and isinstance(payload, list):
-            for index, record in enumerate(payload):
-                item = debris_list[index] if index < len(debris_list) else {}
-                if (record or {}).get("success"):
-                    claimed.append(debris_name(record))
-                else:
-                    pending.append(
-                        {"item": item, "reason": fail_reason(record, str(data.get("msg") or ""))}
-                    )
-            if pending:
-                out(f"⚠️ 批量领取有 {len(pending)} 个失败，改为逐个重试")
-        else:
-            out(f"⚠️ 批量领取碎片失败（{data.get('msg') or data}），改为逐个领取")
-            pending = [
-                {"item": item, "reason": str(data.get("msg") or "批量接口返回异常")}
-                for item in debris_list
-            ]
-
+        def mark_unknown(item: dict, reason: str) -> dict:
+            entry = {"id": item.get("id"), "label": label_of(item), "reason": reason + "，结果未确认", "unconfirmed": True}
+            ctx.setdefault("unconfirmed_debris", {})[item.get("id")] = entry
+            return entry
+        try:
+            data = self._post(ctx, ZEEKR_API["claimDebris"], {"applyCmdList": [to_cmd(i) for i in debris_list]})
+        except Exception:
+            data = {"code": "NETWORK_ERROR"}
+        payload = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("code") != "000000" or not isinstance(payload, list) or len(payload) != len(debris_list):
+            out("⚠️ 批量领取响应异常，结果未确认，本次不重复提交，稍后重新查询")
+            return {"claimed": [], "failed": [mark_unknown(item, "批量领取响应异常") for item in debris_list]}
         failed: List[Dict[str, Any]] = []
+        for index, record in enumerate(payload):
+            item = debris_list[index]
+            why = fail_reason(record if isinstance(record, dict) else None, str(data.get("msg") or ""))
+            if isinstance(record, dict) and record.get("success") is True:
+                claimed.append(debris_name(record))
+            elif not isinstance(record, dict) or record.get("success") is not False or re.search(r"处理中|请勿重复|已核销", why):
+                failed.append(mark_unknown(item, "批量单项状态不明"))
+            else:
+                pending.append({"item": item, "reason": why})
+        if pending:
+            out(f"⚠️ 批量领取有 {len(pending)} 个失败，改为逐个重试")
         for entry in pending:
             item, reason = entry["item"], entry["reason"]
-            one = self._post(ctx, ZEEKR_API["claimDebris"], {"applyCmdList": [to_cmd(item)]})
-            one_payload = one.get("data")
-            ok = (
-                one.get("code") == "000000"
-                and isinstance(one_payload, list)
-                and any((r or {}).get("success") for r in one_payload)
-            )
-            if ok:
-                for record in one_payload:
-                    if (record or {}).get("success"):
-                        claimed.append(debris_name(record))
+            try:
+                one = self._post(ctx, ZEEKR_API["claimDebris"], {"applyCmdList": [to_cmd(item)]})
+            except Exception:
+                one = {"code": "NETWORK_ERROR"}
+            one_payload = one.get("data") if isinstance(one, dict) else None
+            record = one_payload[0] if isinstance(one_payload, list) and len(one_payload) == 1 else None
+            if (not isinstance(one, dict) or one.get("code") != "000000" or not isinstance(record, dict)
+                    or not isinstance(record.get("success"), bool)
+                    or re.search(r"处理中|请勿重复|已核销", fail_reason(record, str(one.get("msg") or "")))):
+                failed.append(mark_unknown(item, "单项领取响应异常"))
+                continue
+            if record["success"]:
+                claimed.append(debris_name(record))
             else:
-                why = fail_reason(
-                    (one_payload or [None])[0], str(one.get("msg") or reason)
-                )
+                why = fail_reason(record, str(one.get("msg") or reason))
                 out(f"❌ 碎片领取失败（{label_of(item)}）: {why}")
                 failed.append({"id": item.get("id"), "label": label_of(item), "reason": why})
             time.sleep(random.uniform(0.8, 1.5))
@@ -1410,7 +1407,7 @@ class ZeekrCheckin(_PluginBase):
         started = time.time()
         claimed: Dict[Any, int] = {}
         attempts: Dict[Any, int] = {}
-        failed: Dict[Any, Dict[str, Any]] = {}
+        failed: Dict[Any, Dict[str, Any]] = dict(ctx.setdefault("unconfirmed_debris", {}))
         debris_count = walk_val = integral_val = lottery_count = 0
         empty_streak = 0
         rounds = 0
@@ -1444,7 +1441,8 @@ class ZeekrCheckin(_PluginBase):
         while True:
             rounds += 1
             got = self._get_uncollected(ctx, out, vlog)
-            d, w, g = fresh(got["debrisList"]), fresh(got["walkList"]), fresh(got["integralList"])
+            d = [item for item in fresh(got["debrisList"]) if item.get("id") not in ctx["unconfirmed_debris"]]
+            w, g = fresh(got["walkList"]), fresh(got["integralList"])
             l = fresh(got["lotteryList"])
             elapsed = time.time() - started
             if self._stop:
